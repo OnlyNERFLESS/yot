@@ -29,9 +29,11 @@ import { StreetView } from '../ui/StreetView';
 import { MetroArrivals, minutesLeft, useArrivals } from '../ui/MetroArrivals';
 import { buildNetwork, sliceLine, type Journey, type Network, type Station } from '../lib/metro';
 import { sameStation } from '../lib/metroEta';
-import { placeAll, sightings, TrainMarkers, type Sighting } from '../map/trains';
+import { isNear, nearRanges, nearStations, placeAll, sightings, TrainMarkers, type Sighting } from '../map/trains';
 import { sweep } from '../lib/metroLive';
 import { loadFavs, loadTrips, rememberTrip, toggleFav } from '../lib/metroSaved';
+import { ANCHOR_TTL, loadAnchors, markTrain, predictTrains } from '../lib/metroSchedule';
+import { legExpected, MetroSchedule, useExpectedText, useNow } from '../ui/MetroSchedule';
 import { fold } from '../lib/fold';
 import { placeMessage, shareText } from '../lib/share';
 
@@ -192,6 +194,8 @@ export function MapScreen({ active, metro = false }: { active: boolean; metro?: 
   const [mQuery, setMQuery] = useState('');
   const [station, setStation] = useState<Station | null>(null);
   const [favs, setFavs] = useState(loadFavs);
+  // Sightings on lines with no live data, behind their predicted trains.
+  const [anchors, setAnchors] = useState(() => loadAnchors());
   const [trips, setTrips] = useState(loadTrips);
   const metroRef = useRef(false);
   const stationTapRef = useRef<(key: string | null) => void>(() => {});
@@ -412,10 +416,11 @@ export function MapScreen({ active, metro = false }: { active: boolean; metro?: 
       ...(to && pickMode !== 'to' ? [point(to.at, { role: 'to' })] : []),
     ];
     setData(map, 'tb-pins', fc(pins));
-    // The open place card is marked by the dropping pin.
-    if (card && !to && !pickMode && !nav) selRef.current?.show(card.at);
+    // The open place card is marked by the dropping pin; not on the metro
+    // screen, which keeps its own selections apart from the Map tab's.
+    if (card && !to && !pickMode && !nav && !metro) selRef.current?.show(card.at);
     else selRef.current?.hide();
-  }, [hits, from, to, card, nav, ready, pickMode]);
+  }, [hits, from, to, card, nav, ready, pickMode, metro]);
 
   // Navigation camera: tilted into a semi-3D view, heading up, the car low on
   // the screen so the road ahead fills it. Linear easing over about one fix
@@ -1218,25 +1223,38 @@ export function MapScreen({ active, metro = false }: { active: boolean; metro?: 
   const etaFocus = metro && active && !nav ? (station ?? (!mPick ? journey?.legs[0]?.from : undefined) ?? null) : null;
   const etaToward = !station ? journey?.legs[0]?.toward : undefined;
   const arrivals = useArrivals(etaFocus?.name ?? null);
-  // Every train on the network, from the slow sweep (lib/metroLive.ts), kept
-  // in a ref: readings arrive about once a second and need no re-render, the
-  // markers read them on their own tick.
+  // Countdown for a predicted first train (lines 6/7) under a planned journey.
+  const schedNow = useNow(metro && active && !!journey);
+  const expectedText = useExpectedText();
+  // Trains show only near the selection: the open station card, or else the
+  // planned trip's legs. Nothing selected, no trains and no sweep.
+  const near = useMemo(() => {
+    if (!net || !metro || !active || nav) return null;
+    if (station) return nearRanges(net, [station.id], []);
+    if (journey && !mPick) return nearRanges(net, [], journey.legs.map((l) => ({ from: l.from.id, to: l.to.id, toward: l.toward.id })));
+    return null;
+  }, [net, metro, active, nav, station, journey, mPick]);
+  const sweepIds = useMemo(() => (net && near ? nearStations(net, near) : []), [net, near]);
+  // Trains in that stretch, from the sweep (lib/metroLive.ts), kept in a ref:
+  // readings arrive about once a second and need no re-render, the markers
+  // read them on their own tick.
   const sweepRef = useRef(new Map<number, Sighting[]>());
-  const sweeping = metro && active && online && !!net;
+  const sweepKey = sweepIds.join(',');
   useEffect(() => {
-    if (!sweeping || !net) return;
+    if (!online || !net || !sweepIds.length) return;
     const ctl = new AbortController();
     const seen = sweepRef.current;
-    void sweep(net, (id, rows, at) => seen.set(id, sightings(net, net.stations[id], rows, at)), ctl.signal);
+    void sweep(net, sweepIds, (id, rows, at) => seen.set(id, sightings(net, net.stations[id], rows, at)), ctl.signal);
     return () => ctl.abort();
-  }, [sweeping, net]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [online, net, sweepKey]);
 
   const trainsRef = useRef<TrainMarkers | null>(null);
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !ready) return;
     const tm = (trainsRef.current ??= new TrainMarkers(map));
-    if (!net || !metro || !active || nav) return tm.run(null);
+    if (!net || !near) return tm.run(null);
     const rows = arrivals.rows;
     const focus = etaFocus && Array.isArray(rows) ? sightings(net, etaFocus, rows, arrivals.at, etaToward) : [];
     const seen = sweepRef.current;
@@ -1245,13 +1263,13 @@ export function MapScreen({ active, metro = false }: { active: boolean; metro?: 
         const now = Date.now();
         // Readings older than three minutes have drifted too far to trust.
         const network = [...seen.values()].flat().filter((x) => now - x.at < 180_000);
-        return placeAll(net, network, focus, now);
+        return placeAll(net, network, focus, now, predictTrains(net, anchors.filter((a) => now - a.at < ANCHOR_TTL), now)).filter((tr) => isNear(near, tr.dir, tr.j));
       },
       (m) => (m === 0 ? t('etaArriving') : `${nf(lang, m)} ${t('etaMin')}`),
     );
     return () => tm.run(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [arrivals, net, ready, metro, active, nav, etaFocus?.id, etaToward?.id, lang]);
+  }, [arrivals, net, ready, near, etaFocus?.id, etaToward?.id, lang, anchors]);
 
   // Map and Metro share one map, so the switch is a soft cross-fade of the
   // map and a rise of the panel rather than the layers snapping over.
@@ -1440,7 +1458,7 @@ export function MapScreen({ active, metro = false }: { active: boolean; metro?: 
     : metro && station ? `st:${station.id}` : metro ? 'metro' : 'idle';
   let sheet: ReactNode = null;
   let sheetLabel = t('route');
-  if (!nav && pickMode && !pickSearch) {
+  if (!nav && !metro && pickMode && !pickSearch) {
     sheetLabel = t(pickMode === 'from' ? 'chooseStartLine' : 'chooseEndLine');
     sheet = (
       <div className="sh-pick">
@@ -1463,7 +1481,7 @@ export function MapScreen({ active, metro = false }: { active: boolean; metro?: 
         <p className="muted small pick-help">{t('pickHelp')}</p>
       </div>
     );
-  } else if (!nav && arrived) {
+  } else if (!nav && !metro && arrived) {
     sheetLabel = t('arrivedAt');
     sheet = (
       <div className="sh-arrived">
@@ -1479,7 +1497,7 @@ export function MapScreen({ active, metro = false }: { active: boolean; metro?: 
         {noteView}
       </div>
     );
-  } else if (!nav && to && !pickSearch) {
+  } else if (!nav && !metro && to && !pickSearch) {
     sheet = (
       <div className="sh-plan">
         <div className="sh-head">
@@ -1548,7 +1566,7 @@ export function MapScreen({ active, metro = false }: { active: boolean; metro?: 
         )}
       </div>
     );
-  } else if (!nav && card) {
+  } else if (!nav && !metro && card) {
     sheetLabel = card.name;
     const h = card.hit;
     const coordText = `${card.at[1].toFixed(5)}, ${card.at[0].toFixed(5)}`;
@@ -1614,7 +1632,7 @@ export function MapScreen({ active, metro = false }: { active: boolean; metro?: 
         {noteView}
       </div>
     );
-  } else if (!nav && catsOpen) {
+  } else if (!nav && !metro && catsOpen) {
     sheetLabel = t('allCategories');
     sheet = (
       <div className="sh-cats">
@@ -1628,7 +1646,7 @@ export function MapScreen({ active, metro = false }: { active: boolean; metro?: 
         </div>
       </div>
     );
-  } else if (!nav && (hits.length > 0 || listTitle)) {
+  } else if (!nav && !metro && (hits.length > 0 || listTitle)) {
     sheetLabel = pickMode ? t(pickMode === 'from' ? 'searchStart' : 'searchEnd') : listTitle ?? t('searchPlaceholder');
     sheet = (
       <div className="sh-list">
@@ -1689,6 +1707,7 @@ export function MapScreen({ active, metro = false }: { active: boolean; metro?: 
           <button type="button" className="btn" onClick={() => walkTo(station)}><WalkIcon aria-hidden /> {t('metroWalk')}</button>
         </div>
         <MetroArrivals arrivals={arrivals} label={(fa) => towardLabel(fa)} />
+        <MetroSchedule net={net} station={station} anchors={anchors} onMark={(a) => setAnchors((l) => markTrain(l, a))} label={stationLabel} />
       </div>
     );
   } else if (!nav && metro) {
@@ -1696,6 +1715,7 @@ export function MapScreen({ active, metro = false }: { active: boolean; metro?: 
     const leg0 = journey?.legs[0];
     const nextRow = leg0 && Array.isArray(arrivals.rows) ? arrivals.rows.find((r) => sameStation(r.toward, leg0.toward.name)) : undefined;
     const nextTrain = nextRow ? minutesLeft(nextRow.minutes, arrivals.at) : null;
+    const leg0Expected = leg0 && net && !mPick ? legExpected(net, anchors, leg0, schedNow) : null;
     const pickRow = (which: 'from' | 'to') => {
       const id = which === 'from' ? mFrom : mTo;
       const s = id !== null && net ? net.stations[id] : null;
@@ -1764,6 +1784,9 @@ export function MapScreen({ active, metro = false }: { active: boolean; metro?: 
                         <strong>{i === 0 ? t('metroRide') : `${t('metroChange')} ${stationLabel(l.from)}`}</strong>
                         <span className="muted">{stationLabel(l.from)} → {stationLabel(l.to)}</span>
                         <span className="muted small">{t('metroToward')} {stationLabel(l.toward)}{sep(lang)}{nf(lang, l.stops)} {t('metroStops')}</span>
+                        {i === 0 && leg0Expected && (
+                          <span className="next-train"><Clock aria-hidden className="inline" /> {t('etaNext')}{sep(lang)}<span className="num">{expectedText(leg0Expected)}</span></span>
+                        )}
                         {i === 0 && nextTrain !== null && (
                           <span className="next-train"><Radio aria-hidden className="inline" /> {t('etaNext')}{sep(lang)}<span className="num">{nextTrain === 0 ? t('etaArriving') : `${nf(lang, nextTrain)} ${t('etaMin')}`}</span></span>
                         )}

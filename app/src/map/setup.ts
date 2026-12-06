@@ -478,8 +478,13 @@ export function addMetro(map: MlMap, flavor: Flavor) {
       'text-opacity': ['case', ['get', 'dim'], 0.35, 1] } });
 }
 
+/** The Map tab's own marks: search hits, start and destination pins, routes.
+ * Hidden on the metro screen, which shares the map but not its selections. */
+const MAP_MARKS = ['tb-alts', 'tb-route-casing', 'tb-route', 'tb-hits', 'tb-pins'];
+
 export function setMetroVisible(map: MlMap, on: boolean) {
   for (const id of METRO_LAYERS) if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', on ? 'visible' : 'none');
+  for (const id of MAP_MARKS) if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', on ? 'none' : 'visible');
 }
 
 export function setData(map: MlMap, id: string, data: GeoJSON.FeatureCollection) {

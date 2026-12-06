@@ -49,8 +49,26 @@ export interface Network {
 }
 
 export const RIDE_MIN = 2.2; // between consecutive stations, dwell included
-const WAIT_MIN = 4; // average wait boarding the first train
-const CHANGE_MIN = 8; // walking between platforms plus the next wait; people prefer fewer changes
+
+/** Minutes per stop (dwell included) and between trains, per line. Lines 6
+ * and 7 were timed by hand on the platform in late 2026: 3 min a stop on
+ * both, a train about every 10 min on 7 (one evening reading; line 6's gap
+ * is assumed the same until timed). The rest follow the live service's pace. */
+export interface LineTiming {
+  ride: number;
+  headway: number;
+}
+const TIMING: Record<string, LineTiming> = {
+  '6': { ride: 3, headway: 10 },
+  '7': { ride: 3, headway: 10 },
+};
+const DEFAULT_TIMING: LineTiming = { ride: RIDE_MIN, headway: 8 };
+export const timingOf = (ref: string): LineTiming => TIMING[ref] ?? DEFAULT_TIMING;
+
+// Boarding waits half a gap on average. A change adds the walk between
+// platforms and a margin, since people prefer fewer changes: 4 + 8/2 keeps
+// the old flat 8 on the lines with live data.
+const CHANGE_WALK_MIN = 4;
 const MERGE_M = 450; // same name within this distance = one interchange station
 
 export function buildNetwork(lines: TransitLine[]): Network {
@@ -119,8 +137,9 @@ export function buildNetwork(lines: TransitLine[]): Network {
         break;
       }
       for (const e of adj[st] ?? []) {
-        const board = d === -1 ? WAIT_MIN : d === e.dir ? 0 : CHANGE_MIN;
-        push(c + board + RIDE_MIN, key(e.to, e.dir), k);
+        const tm = timingOf(e.line);
+        const board = d === e.dir ? 0 : tm.headway / 2 + (d === -1 ? 0 : CHANGE_WALK_MIN);
+        push(c + board + tm.ride, key(e.to, e.dir), k);
       }
     }
     if (end === -1) return null;

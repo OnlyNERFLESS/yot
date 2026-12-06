@@ -1,14 +1,19 @@
 // Live trains on the metro map. The arrivals service gives minutes until the
-// next train reaches a station in each direction; at RIDE_MIN a stop, that
+// next train reaches a station in each direction; at its line's pace (lib/metro.ts timingOf), that
 // places the train some stations up the line, on the line's drawn shape. It
 // is an estimate from live data, not a GPS position.
+//
+// Lines with no live data (6 and 7) get predicted trains instead, from a
+// sighting someone marked on the platform (lib/metroSchedule.ts): drawn
+// hollow and fading as the sighting ages, so they never pass for live ones.
 //
 // Two sources feed it: the whole network, from a slow sweep over about every
 // second station (lib/metroLive.ts), and the station in focus, from its own
 // fresher arrivals. A train seen by both is drawn once, from the focus data.
 import type { Map as MlMap } from 'maplibre-gl';
 import type { LngLat } from '../lib/api';
-import { alongLine, RIDE_MIN, type Network, type Station } from '../lib/metro';
+import { alongLine, timingOf, type Network, type Station } from '../lib/metro';
+import type { Predicted } from '../lib/metroSchedule';
 import { sameStation, type Arrival } from '../lib/metroEta';
 
 export interface TrainFeature {
@@ -21,6 +26,9 @@ export interface TrainFeature {
   j: number;
   /** Approaching the station in focus: drawn large, with its minutes. */
   focus: boolean;
+  /** Predicted from a sighting, not live; `conf` 0-1 sets its opacity. */
+  predicted: boolean;
+  conf: number;
 }
 
 /** One reading: `minutes` before reaching station `i` of direction `dir`, as of `at`. */
@@ -44,22 +52,76 @@ export function sightings(net: Network, station: Station, rows: Arrival[], at: n
   return out;
 }
 
+/** Where a train `j` stops along direction `dir` is, on the drawn line. */
+function placeAt(net: Network, dir: number, j: number): { at: LngLat; bearing: number } {
+  const d = net.dirs[dir];
+  const last = d.seq.length - 1;
+  const st = (x: number) => net.stations[d.seq[Math.max(0, Math.min(x, last))]].at;
+  const geom = net.geomOf(d.line.ref);
+  const k = Math.max(0, Math.min(Math.floor(j), last - 1));
+  return alongLine(geom, st(k), st(k + 1), Math.min(1, j - k));
+}
+
 function place(net: Network, s: Sighting, now: number, focus: boolean): TrainFeature | null {
   const d = net.dirs[s.dir];
   const m = Math.max(0, s.minutes - (now - s.at) / 60_000);
-  const j = s.i - m / RIDE_MIN;
+  const j = Math.min(s.i, s.i - m / timingOf(d.line.ref).ride);
   if (j < -0.25) return null; // not left its terminus yet
-  const st = (x: number) => net.stations[d.seq[Math.max(0, Math.min(x, d.seq.length - 1))]].at;
-  const geom = net.geomOf(d.line.ref);
-  const k = Math.max(0, Math.floor(j));
-  const p = k >= s.i ? { at: st(s.i), bearing: alongLine(geom, st(s.i - 1), st(s.i), 1).bearing } : alongLine(geom, st(k), st(k + 1), j - k);
-  return { ...p, colour: d.line.colour, minutes: Math.round(m), dir: s.dir, j, focus };
+  return { ...placeAt(net, s.dir, j), colour: d.line.colour, minutes: Math.round(m), dir: s.dir, j, focus, predicted: false, conf: 1 };
+}
+
+// ---------- which trains to show ----------
+// Only trains near what is selected: a few stops either side of an open
+// station, or along a planned trip's legs (from a few stops before boarding).
+// Nothing selected, no trains.
+
+/** Stops either side of a selected station, about ten minutes of travel. */
+export const NEAR_STOPS = 4;
+
+/** Stop ranges worth showing, per direction index. */
+export type Near = Map<number, [number, number][]>;
+
+export interface LegRef {
+  from: number;
+  to: number;
+  toward: number;
+}
+
+export function nearRanges(net: Network, stations: number[], legs: LegRef[]): Near {
+  const near: Near = new Map();
+  const add = (dir: number, a: number, b: number) => near.set(dir, [...(near.get(dir) ?? []), [a, b]]);
+  net.dirs.forEach((d, dir) => {
+    for (const id of stations) {
+      const i = d.seq.indexOf(id);
+      if (i >= 0) add(dir, i - NEAR_STOPS, i + NEAR_STOPS);
+    }
+    for (const l of legs) {
+      if (d.seq[d.seq.length - 1] !== l.toward) continue;
+      const a = d.seq.indexOf(l.from);
+      const b = d.seq.indexOf(l.to);
+      if (a >= 0 && b > a) add(dir, a - NEAR_STOPS, b);
+    }
+  });
+  return near;
+}
+
+export const isNear = (near: Near, dir: number, j: number) => near.get(dir)?.some(([a, b]) => j >= a && j <= b) ?? false;
+
+/** Every station inside the ranges: what the sweep should ask about. */
+export function nearStations(net: Network, near: Near): number[] {
+  const out = new Set<number>();
+  for (const [dir, ranges] of near) {
+    const seq = net.dirs[dir].seq;
+    for (const [a, b] of ranges) for (let i = Math.max(0, a); i <= Math.min(b, seq.length - 1); i++) out.add(seq[i]);
+  }
+  return [...out];
 }
 
 /** Every train now. Readings of one train from neighbouring stations land
  * within a station of each other; the nearest reading wins, being the most
  * precise, and focus readings beat the network sweep. */
-export function placeAll(net: Network, network: Sighting[], focus: Sighting[], now: number): TrainFeature[] {
+export function placeAll(net: Network, network: Sighting[], focus: Sighting[], now: number, predicted: Predicted[] = []): TrainFeature[] {
+  const guessed = predicted.map((p): TrainFeature => ({ ...placeAt(net, p.dir, p.j), colour: net.dirs[p.dir].line.colour, minutes: 0, dir: p.dir, j: p.j, focus: false, predicted: true, conf: p.conf }));
   const all = [
     ...focus.map((s) => place(net, s, now, true)),
     ...network.map((s) => place(net, s, now, false)),
@@ -68,7 +130,7 @@ export function placeAll(net: Network, network: Sighting[], focus: Sighting[], n
   for (const t of all.sort((a, b) => Number(b.focus) - Number(a.focus) || a.minutes - b.minutes)) {
     if (!kept.some((k) => k.dir === t.dir && Math.abs(k.j - t.j) < 0.8)) kept.push(t);
   }
-  return kept;
+  return [...kept, ...guessed];
 }
 
 // The trains are DOM markers, not a map layer: GeoJSON re-tiles on a worker
@@ -85,7 +147,7 @@ const tickMs = (zoom: number) => (zoom < COMPACT_BELOW ? 1000 : 500);
 const COMPACT_BELOW = 12.2;
 
 type Source = () => TrainFeature[];
-type El = { el: HTMLDivElement; dir: HTMLElement; min: HTMLElement; text: string; colour: string; focus: boolean; dirIdx: number; j: number };
+type El = { el: HTMLDivElement; dir: HTMLElement; min: HTMLElement; text: string; colour: string; focus: boolean; predicted: boolean; conf: number; dirIdx: number; j: number };
 
 export class TrainMarkers {
   private root = document.createElement('div');
@@ -167,6 +229,10 @@ export class TrainMarkers {
       e.el.style.zIndex = tr.focus ? '2' : '1';
       if (e.colour !== tr.colour) e.el.style.setProperty('--lc', (e.colour = tr.colour));
       if (e.focus !== tr.focus) e.el.classList.toggle('focus', (e.focus = tr.focus));
+      if (e.predicted !== tr.predicted) e.el.classList.toggle('predicted', (e.predicted = tr.predicted));
+      // Opacity in tenths: a style write per change, not per tick.
+      const conf = Math.round(tr.conf * 10) / 10;
+      if (e.conf !== conf) e.el.style.opacity = String((e.conf = conf));
       const text = tr.focus ? this.label(tr.minutes) : '';
       if (e.text !== text) e.min.textContent = e.text = text;
     });
@@ -177,6 +243,6 @@ export class TrainMarkers {
     el.className = 'train';
     el.innerHTML = `<i class="train-pulse"></i><i class="train-dir"></i><span class="train-badge">${TRAIN_SVG}</span><span class="train-min num"></span>`;
     this.root.appendChild(el);
-    return { el, dir: el.querySelector('.train-dir')!, min: el.querySelector('.train-min')!, text: '', colour: '', focus: false, dirIdx: -1, j: 0 };
+    return { el, dir: el.querySelector('.train-dir')!, min: el.querySelector('.train-min')!, text: '', colour: '', focus: false, predicted: false, conf: 1, dirIdx: -1, j: 0 };
   }
 }

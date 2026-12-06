@@ -1,10 +1,10 @@
-// The network sweep behind the always-on live trains. The arrivals service
-// only answers "next train at this station", so seeing every train means
-// asking many stations. This asks about every second station on each covered
-// line, one request at a time about a second apart: the same gentle rate the
-// station IDs were mapped at. A full pass takes about a minute and repeats
-// while the metro screen is open, online and in the foreground. After a run
-// of failures it backs off, since the service is unofficial.
+// The sweep behind the live trains near a selection. The arrivals service
+// only answers "next train at this station", so seeing every train in a
+// stretch of line means asking each station in it. One request at a time
+// about a second apart: the same gentle rate the station IDs were mapped at.
+// It covers only the stations around what is selected (map/trains.ts
+// nearRanges), so a pass takes seconds, and it stops with nothing selected.
+// After a run of failures it backs off, since the service is unofficial.
 import type { Network } from './metro';
 import { arrivalsAt, etaIdsFor, type Arrival } from './metroEta';
 
@@ -12,22 +12,10 @@ const GAP_MS = 1100;
 const FAILS_BEFORE_PAUSE = 5;
 const PAUSE_MS = 3 * 60_000;
 
-/** Stations worth asking: every second stop of each direction, plus its last
- * stop, among those the service knows. Trains run more than two stops apart
- * outside the busiest minutes, so each is next for one of these. */
-export function sweepStations(net: Network): number[] {
-  const pick = new Set<number>();
-  for (const d of net.dirs) {
-    d.seq.forEach((id, i) => {
-      if (i % 2 === 1 || i === d.seq.length - 1) pick.add(id);
-    });
-  }
-  return [...pick].filter((id) => etaIdsFor(net.stations[id].name).length > 0);
-}
-
-/** Sweep until `signal` aborts, reporting each station's arrivals. */
-export async function sweep(net: Network, onResult: (station: number, rows: Arrival[], at: number) => void, signal: AbortSignal) {
-  const ids = sweepStations(net);
+/** Sweep these stations (those the service knows) until `signal` aborts,
+ * reporting each one's arrivals. */
+export async function sweep(net: Network, stations: number[], onResult: (station: number, rows: Arrival[], at: number) => void, signal: AbortSignal) {
+  const ids = stations.filter((id) => etaIdsFor(net.stations[id].name).length > 0);
   const wait = (ms: number) => new Promise<void>((r) => {
     const t = window.setTimeout(r, ms);
     signal.addEventListener('abort', () => (window.clearTimeout(t), r()), { once: true });
